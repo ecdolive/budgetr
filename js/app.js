@@ -363,7 +363,14 @@ function transactionMatchesBudgetSlot(t, txnType, catName, subName){
 // actual" side of a linked item's spending-cap comparison (see
 // resolveBudgets). Signed the same way item.amount already is (negative
 // for an expense), since transaction amounts share that same convention.
-function itemMatchedActual(transactions, txnType, catName, subName, cmi, linkedDescriptions){
+// `claimed` (shared across every item in the same subcategory/month call
+// site — see resolveBudgets) tracks which actual transactions another item
+// already counted as its own matched actual: a transaction is claimed by
+// at most one item, in list order, so e.g. two items modeling the same
+// twice-a-month paycheck off one shared description each get their own
+// real deposit rather than both independently matching (and so both
+// appearing "already covered by actual") the same single deposit.
+function itemMatchedActual(transactions, txnType, catName, subName, cmi, linkedDescriptions, claimed){
   if (cmi == null || !linkedDescriptions || !linkedDescriptions.length) return 0;
   const set = new Set(linkedDescriptions);
   return transactions.reduce((sum,t)=>{
@@ -380,6 +387,10 @@ function itemMatchedActual(transactions, txnType, catName, subName, cmi, linkedD
       if (t.subcategory !== catName) return sum;
     } else if (!transactionMatchesBudgetSlot(t, txnType, catName, subName)){
       return sum;
+    }
+    if (claimed){
+      if (claimed.has(t)) return sum;
+      claimed.add(t);
     }
     return sum + t.amount;
   }, 0);
@@ -422,6 +433,10 @@ function resolveBudgets(raw, year, cmi, currentDay, transactions){
             it.linkedDescriptions.forEach(d=>claimedDescriptions.add(d));
           }
         });
+        // Shared across every linked item below (list order) so a single
+        // real transaction only ever counts as ONE item's matched actual —
+        // see itemMatchedActual.
+        const claimedTxnsCmi = new Set();
         list.forEach(it=>{
           const split = itemCurrentMonthSplit(it, year, cmi, currentDay);
           perDiemRemainingCmi += split.perDiemRemaining;
@@ -431,7 +446,7 @@ function resolveBudgets(raw, year, cmi, currentDay, transactions){
             unlinkedPlanCmi += split.flat;
             return;
           }
-          const matched = itemMatchedActual(txns, txnType, catName, subName, cmi, it.linkedDescriptions);
+          const matched = itemMatchedActual(txns, txnType, catName, subName, cmi, it.linkedDescriptions, claimedTxnsCmi);
           const planned = split.flat;
           linkedForecastCmi += Math.abs(matched) > Math.abs(planned) ? matched : planned;
         });
@@ -3980,15 +3995,15 @@ function distinctDescriptionsFor(kind, category, subcategory){
 
 // Every OTHER item (in the draft, any category/subcategory) that already
 // links a given description, keyed by description — a description can be
-// linked to more than one line item at once (e.g. a shared charge that
-// counts toward more than one budget item's cap), so this is purely
-// informational: the picker (see openLinkTransactionsModal) annotates an
-// already-shared description with who else claims it rather than hiding
-// it, so sharing one is a visible, deliberate choice. Each item that
-// claims a description still compares its own full matched actual against
-// its own plan independently (see itemMatchedActual/resolveBudgets), so
-// the same actual dollars can count toward more than one item's forecast
-// figure once shared.
+// linked to more than one line item at once (e.g. two items modeling the
+// same twice-a-month paycheck off one shared description), so this is
+// purely informational: the picker (see openLinkTransactionsModal)
+// annotates an already-shared description with who else claims it rather
+// than hiding it, so sharing one is a visible, deliberate choice. Each
+// actual transaction still only ever counts toward ONE of those items'
+// matched actual though (first claim wins, in list order — see
+// itemMatchedActual/resolveBudgets): shared dollars move between items,
+// they don't multiply across them.
 function descriptionLinksElsewhere(kind, exceptItemId){
   const list = kind === 'income' ? budgetDraft.income : budgetDraft.expenses;
   const map = new Map();
@@ -4509,21 +4524,39 @@ function renderRightActualList(container, monthFilter){
 // renderRightPlannedList, currentMonthProjectedRows, renderRightProjectedList
 // below) — the plain month abbreviation, or that item's own Day of the
 // month appended when it has one set ("Mar 5"), echoing the M/D shorthand
-// a real transaction row already uses in the same column.
+// a real transaction row already uses in the same column. Clamped to the
+// month's actual last day (e.g. a dayOfMonth of 31 lands on "Nov 30"), same
+// as addMonthlyItemDaily's own placement of this item on the chart.
 function budgetedDateLabel(m, item){
-  return item.dayOfMonth ? `${MONTHS[m]} ${item.dayOfMonth}` : MONTHS[m];
+  if (!item.dayOfMonth) return MONTHS[m];
+  const day = Math.min(Number(item.dayOfMonth), daysInMonth(DATA.year, m));
+  return `${MONTHS[m]} ${day}`;
+}
+// A single month's worth of planned/remaining rows (see
+// renderRightPlannedList, currentMonthProjectedRows,
+// renderRightProjectedList) get pushed in whatever order their source
+// items happen to iterate in (linked/unlinked/per-diem passes, or just
+// items.forEach) — not day-of-month order — so every caller sorts its own
+// month's chunk through here before appending it to the panel's full row
+// list. An item with no Day of the month set (per diem items included)
+// sorts after every dated item, in its original relative order (Array#sort
+// is stable).
+function sortRowsByDay(rows){
+  return rows.slice().sort((a,b)=>(a._day ?? Infinity) - (b._day ?? Infinity));
 }
 function renderRightPlannedList(container, monthFilter){
   const items = getSelectedBudgetItems();
   const rows = [];
   for (let m=0;m<12;m++){
     if (monthFilter!==null && monthFilter!==undefined && m!==monthFilter) continue;
+    const monthRows = [];
     items.forEach(it=>{
       const v = it.monthly[m];
       if (v){
-        rows.push({ dateLabel: budgetedDateLabel(m, it), description: it.label, amount: v, _m:m, planned: true });
+        monthRows.push({ dateLabel: budgetedDateLabel(m, it), description: it.label, amount: v, _m:m, planned: true, _day: it.dayOfMonth ? Number(it.dayOfMonth) : Infinity });
       }
     });
+    rows.push(...sortRowsByDay(monthRows));
   }
   renderRightTxnTable(container, rows);
 }
@@ -5088,6 +5121,11 @@ function openEditDraftItemModal(item, sub, cat, kind){
 // Built as two separate passes (rather than one interleaved-per-item
 // pass) so every real transaction this month lists before any remaining
 // budgeted/forecasted amount, regardless of which item produced which.
+// Each pass is pushed in item-iteration order, not date order, so both get
+// sorted before returning: actualRows by the transaction's own date,
+// remainingRows by Day of the month (see sortRowsByDay) — otherwise e.g.
+// two linked items matching the same shared description could list their
+// actual transactions out of date order relative to each other.
 // Shared by renderRightProjectedList (the Year table's Forecast pill) and
 // renderRight's Month-view branch (see renderRight), so a selected row's
 // current-month drill-down shows the same "actual, then remaining" list
@@ -5097,7 +5135,7 @@ function currentMonthProjectedRows(m){
   const items = getSelectedBudgetItems();
   const flatItems = items.filter(it=>!isPerDiemItem(it));
   const perDiemItems = items.filter(it=>isPerDiemItem(it));
-  const txnRow = (t) => ({ dateLabel: txnDateLabel(t), description: t.description, amount: t.amount, planned: false });
+  const txnRow = (t) => ({ dateLabel: txnDateLabel(t), description: t.description, amount: t.amount, planned: false, _date: t.date });
   const monthTxns = getSelectedTxns(m);
   const linkedItems = flatItems.filter(it=>it.linkedDescriptions && it.linkedDescriptions.length);
   const unlinkedItems = flatItems.filter(it=>!(it.linkedDescriptions && it.linkedDescriptions.length));
@@ -5107,16 +5145,18 @@ function currentMonthProjectedRows(m){
   const actualRows = [];
   const remainingRows = [];
   // A transaction description can be linked to more than one item (see
-  // descriptionLinksElsewhere) — each item still independently compares
-  // its own full matched actual against its own plan below (so a shared
-  // transaction can count toward more than one item's "remaining" gap, by
-  // design), but it must still only ever appear once in the displayed
-  // list itself: pushing it again per additional item that also claims it
-  // would double (or triple, ...) it into this panel's own total, on top
-  // of the real dollar amount, which is a real bug — not the same thing
-  // as the deliberate double-counting the Forecast pill's aggregate
-  // figure already accepts for a shared link.
+  // descriptionLinksElsewhere) — e.g. a twice-a-month paycheck modeled as
+  // two items sharing one linked description. Each real transaction still
+  // only ever appears once in the displayed list (tracked by
+  // displayedTxns), AND only ever counts as one item's own matched actual
+  // (tracked by claimedTxns, in list order — see itemMatchedActual): once
+  // the first item's deposit has arrived and claimed it, a later item
+  // sharing that description compares against zero matched actual, so its
+  // own still-outstanding expected occurrence correctly shows as a
+  // "(remaining)" row instead of looking already covered by the other
+  // item's deposit.
   const displayedTxns = new Set();
+  const claimedTxns = new Set();
 
   linkedItems.forEach(it=>{
     const matchedTxns = monthTxns.filter(t=>it.linkedDescriptions.includes(t.description));
@@ -5125,11 +5165,15 @@ function currentMonthProjectedRows(m){
       displayedTxns.add(t);
       actualRows.push(txnRow(t));
     });
-    const matched = matchedTxns.reduce((a,t)=>a+t.amount,0);
+    const matched = matchedTxns.reduce((a,t)=>{
+      if (claimedTxns.has(t)) return a;
+      claimedTxns.add(t);
+      return a+t.amount;
+    },0);
     const planned = it.monthly[m] || 0;
     if (Math.abs(planned) > Math.abs(matched)){
       const remaining = Math.round((planned-matched)*100)/100;
-      if (remaining) remainingRows.push({ dateLabel: budgetedDateLabel(m, it), description: `${it.label} (remaining)`, amount: remaining, planned: true });
+      if (remaining) remainingRows.push({ dateLabel: budgetedDateLabel(m, it), description: `${it.label} (remaining)`, amount: remaining, planned: true, _day: it.dayOfMonth ? Number(it.dayOfMonth) : Infinity });
     }
   });
 
@@ -5141,7 +5185,7 @@ function currentMonthProjectedRows(m){
   } else {
     unlinkedItems.forEach(it=>{
       const v = it.monthly[m];
-      if (v) remainingRows.push({ dateLabel: budgetedDateLabel(m, it), description: it.label, amount: v, planned: true });
+      if (v) remainingRows.push({ dateLabel: budgetedDateLabel(m, it), description: it.label, amount: v, planned: true, _day: it.dayOfMonth ? Number(it.dayOfMonth) : Infinity });
     });
   }
 
@@ -5150,10 +5194,11 @@ function currentMonthProjectedRows(m){
     if (remainingDays <= 0) return;
     const rate = Number(it.amount) || 0;
     const v = Math.round(rate * remainingDays * 100)/100;
-    if (v) remainingRows.push({ dateLabel: budgetedDateLabel(m, it), description: `${it.label} (remaining)`, amount: v, planned: true });
+    if (v) remainingRows.push({ dateLabel: budgetedDateLabel(m, it), description: `${it.label} (remaining)`, amount: v, planned: true, _day: it.dayOfMonth ? Number(it.dayOfMonth) : Infinity });
   });
 
-  return [...actualRows, ...remainingRows];
+  const sortedActualRows = actualRows.slice().sort((a,b)=> a._date < b._date ? -1 : a._date > b._date ? 1 : 0);
+  return [...sortedActualRows, ...sortRowsByDay(remainingRows)];
 }
 
 function renderRightProjectedList(container){
@@ -5169,10 +5214,12 @@ function renderRightProjectedList(container){
     if (cmi !== null && m < cmi){
       getSelectedTxns(m).forEach(t=>rows.push(txnRow(t)));
     } else {
+      const monthRows = [];
       items.forEach(it=>{
         const v = it.monthly[m];
-        if (v) rows.push({ dateLabel: budgetedDateLabel(m, it), description: it.label, amount: v, planned: true });
+        if (v) monthRows.push({ dateLabel: budgetedDateLabel(m, it), description: it.label, amount: v, planned: true, _day: it.dayOfMonth ? Number(it.dayOfMonth) : Infinity });
       });
+      rows.push(...sortRowsByDay(monthRows));
     }
   }
   renderRightTxnTable(container, rows);
