@@ -15,8 +15,11 @@ const MONTH_ABBR = ['jan','feb','mar','apr','may','jun','jul','aug','sep','oct',
 const DELETE_ICON_SVG = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M7.25 7.75L7.66682 17.3369C7.71333 18.4066 8.59415 19.25 9.66493 19.25H14.3351C15.4058 19.25 16.2867 18.4066 16.3332 17.3369L16.75 7.75M7.25 7.75H9.5M7.25 7.75H6M16.75 7.75H14.5M16.75 7.75H18M14.5 7.75H9.5M14.5 7.75L14.3264 5.66695C14.2832 5.14866 13.85 4.75 13.3299 4.75H10.6701C10.15 4.75 9.71678 5.14866 9.67359 5.66695L9.5 7.75" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
 
 /* ============================================================
-   CSV PARSING (Fidelity Full View export format) — unchanged
-   from the prior build.
+   CSV PARSING (Fidelity Full View export format). Fidelity has shipped
+   two layouts, both supported so older exports still load:
+     - current: "Account" / "Type" columns, types like "EXPENSE"
+     - older: "Account Name" / "Transaction Type" columns, types like
+       "Expenses", plus an optional "Hidden Transaction" column
    ============================================================ */
 function parseCSVLine(line){
   const out = [];
@@ -48,6 +51,16 @@ function parseDate(s){
   return new Date(parseInt(m[3],10), mi, parseInt(m[2],10));
 }
 
+// Maps a CSV type value from either export layout onto the spelling the rest
+// of the app compares against ('Expenses' / 'Income'). Anything else (e.g.
+// transfers) passes through untouched and stays out of both totals.
+function normalizeTxnType(s){
+  const t = s.toLowerCase();
+  if (t === 'expense' || t === 'expenses') return 'Expenses';
+  if (t === 'income') return 'Income';
+  return s;
+}
+
 function parseFidelityCSV(text, sourceName){
   const lines = text.split(/\r\n|\n|\r/);
   const footerIdx = lines.findIndex(l => l.includes('DATA GLOSSARY'));
@@ -56,12 +69,13 @@ function parseFidelityCSV(text, sourceName){
   const header = parseCSVLine(lines[1]).map(h=>h.trim());
   const amtIdx = header.findIndex(h => h.startsWith('Amount'));
   if (amtIdx === -1) throw new Error(`${sourceName}: no "Amount" column found — is this a Fidelity Full View export?`);
+  const findColumn = (...names) => header.findIndex(h => names.includes(h));
   const idx = {
     date: header.indexOf('Date'),
     description: header.indexOf('Description'),
     amount: amtIdx,
-    account: header.indexOf('Account Name'),
-    type: header.indexOf('Transaction Type'),
+    account: findColumn('Account', 'Account Name'),
+    type: findColumn('Type', 'Transaction Type'),
     category: header.indexOf('Category'),
     subcategory: header.indexOf('Subcategory'),
     hidden: header.indexOf('Hidden Transaction'),
@@ -83,7 +97,7 @@ function parseFidelityCSV(text, sourceName){
       date, amount,
       description: cells[idx.description] || '',
       account: cells[idx.account] || '',
-      type: cells[idx.type] || '',
+      type: normalizeTxnType(cells[idx.type] || ''),
       category: cells[idx.category] || '',
       subcategory: cells[idx.subcategory] || '',
     });
